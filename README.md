@@ -136,6 +136,20 @@ Create `developer` and `staging` (no protection rules) and `production` (require
 
 The OIDC trust policy expects these exact names: `developer` and `staging` map to the non-production role, `production` maps to the production role.
 
+GitHub embeds numeric owner and repository IDs in the OIDC `sub` claim for newer repositories:
+
+```
+repo:<owner>@<owner-id>/<repo>@<repo-id>:ref:refs/heads/main
+```
+
+`github_owner_id` and `github_repository_id` in `terraform/bootstrap/variables.tf` must match the repository. Read them with:
+
+```bash
+gh api repos/rppf/order-service --jq '{owner: .owner.id, repo: .id}'
+```
+
+If they are wrong, every `configure-aws-credentials` step fails with `Not authorized to perform sts:AssumeRoleWithWebIdentity`.
+
 ## Branch workflow
 
 | Action | Result |
@@ -174,6 +188,10 @@ Actions → `cleanup-previews` → Run workflow → set `branch` to a feature br
 
 - Runtime: the ECS deployment circuit breaker rolls back a failed rollout automatically. Re-deploy a previous digest to roll forward.
 - Infrastructure: previews and environments are destroyed with a reviewed `plan -destroy` artifact, never a blind destroy.
+
+**OIDC assume-role failures**
+
+CloudTrail stores the rejected subject in `userIdentity.principalId` of the `AssumeRoleWithWebIdentity` event. Compare it with `local.github_subject_prefix` in `terraform/bootstrap/main.tf`; if the repository IDs differ, update the bootstrap variables and re-apply.
 
 **Local validation**
 

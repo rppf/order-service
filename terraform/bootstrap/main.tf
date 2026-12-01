@@ -38,18 +38,23 @@ locals {
 
   execution_role_arn = "arn:aws:iam::${local.account_id}:role/${var.execution_role_name}"
 
+  # Newer GitHub repositories receive OIDC subjects that embed the numeric
+  # owner and repository IDs, for example:
+  #   repo:rppf@12427354/order-service@1478970228:ref:refs/heads/main
+  # The legacy "repo:<owner>/<repo>" form does not match those tokens.
+  github_subject_prefix = "repo:${var.github_owner}@${var.github_owner_id}/${var.github_repository}@${var.github_repository_id}"
+
   repository_subjects = concat(
     [
       for branch in var.persistent_branches :
-      "repo:${var.github_owner}/${var.github_repository}:ref:refs/heads/${branch}"
+      "${local.github_subject_prefix}:ref:refs/heads/${branch}"
     ],
     [
       for environment in var.nonprod_environment_names :
-      "repo:${var.github_owner}/${var.github_repository}:environment:${environment}"
+      "${local.github_subject_prefix}:environment:${environment}"
     ],
     [
-      "repo:${var.github_owner}/${var.github_repository}:ref:refs/heads/${var.feature_branch_pattern}",
-      "repo:${var.github_owner}/${var.github_repository}:pull_request",
+      "${local.github_subject_prefix}:ref:refs/heads/${var.feature_branch_pattern}",
     ]
   )
 }
@@ -207,7 +212,7 @@ data "aws_iam_policy_document" "github_prod_trust" {
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_owner}/${var.github_repository}:environment:${var.production_environment_name}"]
+      values   = ["${local.github_subject_prefix}:environment:${var.production_environment_name}"]
     }
   }
 }

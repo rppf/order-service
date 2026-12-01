@@ -21,6 +21,28 @@ variable "github_repository" {
   default     = "order-service"
 }
 
+variable "github_owner_id" {
+  description = "Numeric GitHub account ID for github_owner. Newer repositories receive OIDC subjects in the form repo:<owner>@<owner-id>/<repo>@<repo-id>:..."
+  type        = string
+  default     = "12427354"
+
+  validation {
+    condition     = can(regex("^[0-9]+$", var.github_owner_id))
+    error_message = "github_owner_id must be numeric."
+  }
+}
+
+variable "github_repository_id" {
+  description = "Numeric GitHub repository ID. Fetched with: gh api repos/<owner>/<repo> --jq .id"
+  type        = string
+  default     = "1478970228"
+
+  validation {
+    condition     = can(regex("^[0-9]+$", var.github_repository_id))
+    error_message = "github_repository_id must be numeric."
+  }
+}
+
 variable "persistent_branches" {
   description = "Branches allowed to deploy the persistent developer/staging/production environments."
   type        = list(string)
