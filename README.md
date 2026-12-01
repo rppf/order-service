@@ -197,6 +197,27 @@ Actions → `cleanup-previews` → Run workflow → set `branch` to a feature br
 
 CloudTrail stores the rejected subject in `userIdentity.principalId` of the `AssumeRoleWithWebIdentity` event. Compare it with `local.github_subject_prefix` in `terraform/bootstrap/main.tf`; if the repository IDs differ, update the bootstrap variables and re-apply.
 
+**`couldn't find resource` for a resource that exists**
+
+The AWS provider maps any HTTP 400 from some read calls (for example `ecs:DescribeTaskDefinition`) to "not found" and drops the AWS error message, so a missing IAM permission looks like a missing resource. If Terraform says a resource it just created "couldn't find resource", check CloudTrail for the CI role:
+
+```bash
+aws cloudtrail lookup-events \
+  --lookup-attributes AttributeKey=Username,AttributeValue=GitHubActions \
+  --start-time 2026-01-01T00:00:00Z --end-time 2026-01-01T01:00:00Z \
+  --query 'Events[].CloudTrailEvent' --output text | grep -o '"eventName":"[^"]*","awsRegion":"[^"]*"[^}]*"errorCode":"[^"]*"' 
+```
+
+Some ECS actions (`DescribeTaskDefinition`, `DeregisterTaskDefinition`, the `List*` APIs) support no resource types, so they must be granted with `"Resource": "*"`. Scoping them to an ARN makes IAM ignore the statement. Verify a grant with:
+
+```bash
+aws iam simulate-principal-policy \
+  --policy-source-arn arn:aws:iam::<account>:role/order-service-ci-prod \
+  --action-names ecs:DescribeTaskDefinition \
+  --resource-arns "*" \
+  --query 'EvaluationResults[].[EvalActionName,EvalDecision]' --output text
+```
+
 **Local validation**
 
 ```bash

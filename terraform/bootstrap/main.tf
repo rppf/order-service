@@ -271,17 +271,20 @@ data "aws_iam_policy_document" "ci_deploy" {
   }
 
   statement {
-    sid    = "EcsClusterRead"
-    effect = "Allow"
-
-    actions = [
-      "ecs:DescribeClusters",
-      "ecs:ListClusters",
-      "ecs:ListServices",
-      "ecs:ListTasks",
-    ]
-
+    sid       = "EcsClusterRead"
+    effect    = "Allow"
+    actions   = ["ecs:DescribeClusters"]
     resources = [local.cluster_arn]
+  }
+
+  # The ECS list APIs are account-wide: they support no resource types, so IAM
+  # evaluates them against "*" and a statement scoped to a cluster ARN never
+  # matches.
+  statement {
+    sid       = "EcsListRead"
+    effect    = "Allow"
+    actions   = ["ecs:ListClusters", "ecs:ListServices", "ecs:ListTasks"]
+    resources = ["*"]
   }
 
   statement {
@@ -306,16 +309,22 @@ data "aws_iam_policy_document" "ci_deploy" {
   }
 
   statement {
-    sid    = "EcsTaskDefinitions"
-    effect = "Allow"
-
-    actions = [
-      "ecs:DeregisterTaskDefinition",
-      "ecs:DescribeTaskDefinition",
-      "ecs:RegisterTaskDefinition",
-    ]
-
+    sid       = "EcsTaskDefinitionRegister"
+    effect    = "Allow"
+    actions   = ["ecs:RegisterTaskDefinition"]
     resources = local.task_definition_arns
+  }
+
+  # DescribeTaskDefinition and DeregisterTaskDefinition support no resource
+  # types, so scoping them to task-definition ARNs makes IAM ignore the
+  # statement entirely. The AWS provider treats the resulting AccessDenied
+  # (an HTTP 400) as "not found" and reports the misleading
+  # "reading ECS Task Definition (...): couldn't find resource".
+  statement {
+    sid       = "EcsTaskDefinitionReadDeregister"
+    effect    = "Allow"
+    actions   = ["ecs:DeregisterTaskDefinition", "ecs:DescribeTaskDefinition"]
+    resources = ["*"]
   }
 
   statement {
@@ -431,6 +440,7 @@ data "aws_iam_policy_document" "ci_deploy" {
 
     actions = [
       "ec2:DescribeAvailabilityZones",
+      "ec2:DescribeInternetGateways",
       "ec2:DescribeSecurityGroups",
       "ec2:DescribeSubnets",
       "ec2:DescribeTags",
