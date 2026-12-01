@@ -43,7 +43,6 @@ jobs:
       TF_VAR_service_name: ${{ vars.SERVICE_NAME }}
       TF_VAR_cluster_name: ${{ vars.ECS_CLUSTER_NAME }}
       TF_VAR_vpc_id: ${{ vars.VPC_ID }}
-      TF_VAR_public_subnet_ids: ${{ vars.PUBLIC_SUBNET_IDS_JSON }}
       TF_VAR_task_security_group_id: ${{ vars.TASK_SECURITY_GROUP_ID }}
       TF_VAR_execution_role_arn: ${{ vars.EXECUTION_ROLE_ARN }}
       TF_VAR_listener_arn: ${{ vars.ALB_LISTENER_ARN }}
@@ -63,6 +62,11 @@ jobs:
         uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
           terraform_wrapper: false
+
+      - name: Resolve subnet IDs
+        uses: ./.github/actions/subnet-ids
+        with:
+          subnet_ids_json: ${{ vars.PUBLIC_SUBNET_IDS_JSON }}
 
       - name: Reap preview environments
         shell: bash

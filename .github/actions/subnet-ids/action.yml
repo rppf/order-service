@@ -1,0 +1,39 @@
+name: subnet-ids
+description: >-
+  Validates the PUBLIC_SUBNET_IDS_JSON repository variable and exports it as
+  TF_VAR_public_subnet_ids for the following Terraform steps.
+
+inputs:
+  subnet_ids_json:
+    description: JSON array of public subnet IDs, normally vars.PUBLIC_SUBNET_IDS_JSON.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Normalize and validate subnet IDs
+      shell: bash
+      env:
+        RAW_SUBNET_IDS_JSON: ${{ inputs.subnet_ids_json }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "${RAW_SUBNET_IDS_JSON}" ]; then
+          echo "::error::Repository variable PUBLIC_SUBNET_IDS_JSON is not set."
+          exit 1
+        fi
+
+        # Values pasted from a terminal often carry escaped quotes
+        # ("[\"subnet-a\",\"subnet-b\"]") or trailing newlines. Terraform would
+        # reject those as invalid HCL, so normalize before validation.
+        subnets=$(printf '%s' "${RAW_SUBNET_IDS_JSON}" | tr -d '\\' | tr -d '\r\n')
+
+        if ! jq -e 'type == "array" and length >= 2 and all(.[]; type == "string" and test("^subnet-[0-9a-f]{8,17}$"))' <<<"${subnets}" >/dev/null 2>&1; then
+          echo "::error::PUBLIC_SUBNET_IDS_JSON must be a JSON array of at least two subnet IDs, for example:"
+          echo "::error::[\"subnet-0123456789abcdef0\",\"subnet-0fedcba9876543210\"]"
+          echo "::error::Received: ${RAW_SUBNET_IDS_JSON}"
+          exit 1
+        fi
+
+        echo "TF_VAR_public_subnet_ids=${subnets}" >> "$GITHUB_ENV"
+        echo "Public subnets: $(jq -r 'join(", ")' <<<"${subnets}")"

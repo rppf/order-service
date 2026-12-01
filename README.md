@@ -55,6 +55,8 @@ terraform/
     _build-image.yml        Reusable build: buildx, tags, scan, digest
     ci-cd.yml               Tests, build, plan/apply, preview deploy, destroy
     cleanup-previews.yml    Nightly reaper and manual destroy
+  actions/
+    subnet-ids/             Validates PUBLIC_SUBNET_IDS_JSON and exports TF_VAR_public_subnet_ids
   dependabot.yml
 scripts/
   preview-inputs.sh         Derives preview IDs and a free ALB priority
@@ -127,6 +129,8 @@ Settings → Secrets and variables → Actions → Variables:
 | `ALB_DNS_NAME` | platform output `alb_dns_name` |
 | `TASK_SECURITY_GROUP_ID` | platform output `task_security_group_id` |
 | `EXECUTION_ROLE_ARN` | platform output `execution_role_arn` |
+
+`PUBLIC_SUBNET_IDS_JSON` must be the raw JSON array. The `subnet-ids` composite action strips escaped quotes (a common terminal paste artifact) and rejects anything that is not an array of at least two subnet IDs before Terraform runs.
 
 No static AWS credentials or secrets are stored in GitHub.
 
