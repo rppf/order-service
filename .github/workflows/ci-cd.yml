@@ -1,0 +1,455 @@
+name: service-ci-cd
+
+on:
+  push:
+    branches:
+      - develop
+      - staging
+      - main
+      - "feature/**"
+  pull_request:
+    branches:
+      - develop
+      - staging
+      - main
+  delete:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # -------------------------------------------------------------------------
+  # Validation
+  # -------------------------------------------------------------------------
+  test:
+    name: Unit tests
+    if: github.event_name != 'delete'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Run unit tests
+        run: npm test
+
+  terraform-checks:
+    name: Terraform checks
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_wrapper: false
+
+      - name: Check formatting
+        run: terraform fmt -check -recursive terraform
+
+      - name: Validate every root module
+        shell: bash
+        run: |
+          set -euo pipefail
+          for root in terraform/bootstrap terraform/platform terraform/service; do
+            echo "::group::terraform validate ${root}"
+            terraform -chdir="${root}" init -backend=false -input=false
+            terraform -chdir="${root}" validate
+            echo "::endgroup::"
+          done
+
+  # -------------------------------------------------------------------------
+  # Build once per commit
+  # -------------------------------------------------------------------------
+  build:
+    name: Build image
+    if: github.event_name == 'push'
+    needs: test
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/_build-image.yml
+    with:
+      branch: ${{ github.ref_name }}
+      sha: ${{ github.sha }}
+
+  # -------------------------------------------------------------------------
+  # Persistent environments: plan, then apply behind an environment gate
+  # -------------------------------------------------------------------------
+  plan-persistent:
+    name: Plan persistent environment
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref_name == 'develop' || github.ref_name == 'staging' || github.ref_name == 'main')
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      env_name: ${{ steps.settings.outputs.env_name }}
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      SERVICE_NAME: ${{ vars.SERVICE_NAME }}
+      TF_IN_AUTOMATION: "true"
+      TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+      TF_VAR_service_name: ${{ vars.SERVICE_NAME }}
+      TF_VAR_cluster_name: ${{ vars.ECS_CLUSTER_NAME }}
+      TF_VAR_vpc_id: ${{ vars.VPC_ID }}
+      TF_VAR_public_subnet_ids: ${{ vars.PUBLIC_SUBNET_IDS_JSON }}
+      TF_VAR_task_security_group_id: ${{ vars.TASK_SECURITY_GROUP_ID }}
+      TF_VAR_execution_role_arn: ${{ vars.EXECUTION_ROLE_ARN }}
+      TF_VAR_listener_arn: ${{ vars.ALB_LISTENER_ARN }}
+      TF_VAR_alb_dns_name: ${{ vars.ALB_DNS_NAME }}
+      TF_VAR_image_uri: ${{ needs.build.outputs.image_uri }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Configure AWS credentials (GitHub OIDC)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_wrapper: false
+
+      - name: Resolve environment settings
+        id: settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF_NAME" in
+            develop)
+              env_name=developer; priority=10; capacity=FARGATE_SPOT; desired=1; retention=7 ;;
+            staging)
+              env_name=staging; priority=20; capacity=FARGATE; desired=1; retention=14 ;;
+            main)
+              env_name=production; priority=30; capacity=FARGATE; desired=2; retention=30 ;;
+            *)
+              echo "::error::Unsupported branch ${GITHUB_REF_NAME}"; exit 1 ;;
+          esac
+
+          {
+            echo "ENV_NAME=${env_name}"
+            echo "TF_VAR_environment=${env_name}"
+            echo "TF_VAR_deployment_id=${env_name}"
+            echo "TF_VAR_name_prefix=${SERVICE_NAME}-${env_name}"
+            echo "TF_VAR_path_pattern=/${env_name}/${SERVICE_NAME}/*"
+            echo "TF_VAR_listener_rule_priority=${priority}"
+            echo "TF_VAR_capacity_provider=${capacity}"
+            echo "TF_VAR_desired_count=${desired}"
+            echo "TF_VAR_log_retention_days=${retention}"
+          } >> "$GITHUB_ENV"
+
+          echo "env_name=${env_name}" >> "$GITHUB_OUTPUT"
+
+      - name: Terraform init
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform -chdir=terraform/service init -input=false \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=${SERVICE_NAME}/${ENV_NAME}/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      - name: Terraform plan
+        shell: bash
+        run: terraform -chdir=terraform/service plan -input=false -lock-timeout=10m -no-color -out=tfplan
+
+      - name: Upload plan artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: tfplan-${{ env.ENV_NAME }}
+          path: terraform/service/tfplan
+          retention-days: 5
+          if-no-files-found: error
+
+      - name: Summarise plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "### Plan: ${ENV_NAME}"
+            echo '```'
+            terraform -chdir=terraform/service show -json tfplan \
+              | jq -r '(.resource_changes // [])[] | "\(.change.actions | join("/")) \(.address)"'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  apply-persistent:
+    name: Apply persistent environment
+    needs: plan-persistent
+    if: needs.plan-persistent.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: ${{ needs.plan-persistent.outputs.env_name }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      SERVICE_NAME: ${{ vars.SERVICE_NAME }}
+      ENV_NAME: ${{ needs.plan-persistent.outputs.env_name }}
+      AWS_ROLE_ARN: ${{ needs.plan-persistent.outputs.env_name == 'production' && vars.AWS_ROLE_ARN_PROD || vars.AWS_ROLE_ARN }}
+      TF_IN_AUTOMATION: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Configure AWS credentials (GitHub OIDC)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_wrapper: false
+
+      - name: Download plan artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: tfplan-${{ env.ENV_NAME }}
+          path: terraform/service
+
+      - name: Terraform init
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform -chdir=terraform/service init -input=false \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=${SERVICE_NAME}/${ENV_NAME}/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      - name: Terraform apply
+        shell: bash
+        run: terraform -chdir=terraform/service apply -input=false -lock-timeout=10m -no-color tfplan
+
+      - name: Summarise deployment
+        shell: bash
+        run: |
+          set -euo pipefail
+          url=$(terraform -chdir=terraform/service output -raw service_url)
+          {
+            echo "### ${ENV_NAME} deployment"
+            echo "[${url}](${url})"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # -------------------------------------------------------------------------
+  # Ephemeral feature-branch environments
+  # -------------------------------------------------------------------------
+  deploy-feature:
+    name: Deploy feature environment
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref_name, 'feature/')
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      SERVICE_NAME: ${{ vars.SERVICE_NAME }}
+      ALB_LISTENER_ARN: ${{ vars.ALB_LISTENER_ARN }}
+      BRANCH: ${{ github.ref_name }}
+      TF_IN_AUTOMATION: "true"
+      TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+      TF_VAR_service_name: ${{ vars.SERVICE_NAME }}
+      TF_VAR_cluster_name: ${{ vars.ECS_CLUSTER_NAME }}
+      TF_VAR_vpc_id: ${{ vars.VPC_ID }}
+      TF_VAR_public_subnet_ids: ${{ vars.PUBLIC_SUBNET_IDS_JSON }}
+      TF_VAR_task_security_group_id: ${{ vars.TASK_SECURITY_GROUP_ID }}
+      TF_VAR_execution_role_arn: ${{ vars.EXECUTION_ROLE_ARN }}
+      TF_VAR_listener_arn: ${{ vars.ALB_LISTENER_ARN }}
+      TF_VAR_alb_dns_name: ${{ vars.ALB_DNS_NAME }}
+      TF_VAR_image_uri: ${{ needs.build.outputs.image_uri }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Configure AWS credentials (GitHub OIDC)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_wrapper: false
+
+      - name: Resolve preview identifiers
+        id: preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          eval "$(bash scripts/preview-inputs.sh "${BRANCH}" "${SERVICE_NAME}" "${ALB_LISTENER_ARN}")"
+
+          {
+            echo "deployment_id=${DEPLOYMENT_ID}"
+            echo "path_pattern=${PATH_PATTERN}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "TF_VAR_environment=preview"
+            echo "TF_VAR_deployment_id=${DEPLOYMENT_ID}"
+            echo "TF_VAR_name_prefix=${NAME_PREFIX}"
+            echo "TF_VAR_path_pattern=${PATH_PATTERN}"
+            echo "TF_VAR_listener_rule_priority=${LISTENER_RULE_PRIORITY}"
+            echo "TF_VAR_branch=${BRANCH}"
+            echo "TF_VAR_capacity_provider=FARGATE_SPOT"
+            echo "TF_VAR_desired_count=1"
+            echo "TF_VAR_log_retention_days=3"
+            echo "STATE_KEY=${SERVICE_NAME}/branches/${DEPLOYMENT_ID}.tfstate"
+          } >> "$GITHUB_ENV"
+
+      - name: Terraform init
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform -chdir=terraform/service init -input=false -reconfigure \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=${STATE_KEY}" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      - name: Terraform plan
+        shell: bash
+        run: terraform -chdir=terraform/service plan -input=false -lock-timeout=10m -no-color -out=tfplan
+
+      - name: Terraform apply
+        shell: bash
+        run: terraform -chdir=terraform/service apply -input=false -lock-timeout=10m -no-color tfplan
+
+      - name: Summarise preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          url=$(terraform -chdir=terraform/service output -raw service_url)
+          {
+            echo "### Preview: ${BRANCH}"
+            echo "[${url}](${url})"
+            echo ""
+            echo "Destroyed automatically when the branch is deleted, or by the cleanup-previews workflow."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  destroy-feature:
+    name: Destroy feature environment
+    if: >-
+      github.event_name == 'delete' &&
+      github.event.ref_type == 'branch' &&
+      (startsWith(github.event.ref, 'feature/') || startsWith(github.event.ref, 'refs/heads/feature/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      SERVICE_NAME: ${{ vars.SERVICE_NAME }}
+      ALB_LISTENER_ARN: ${{ vars.ALB_LISTENER_ARN }}
+      BRANCH: ${{ github.event.ref }}
+      TF_IN_AUTOMATION: "true"
+      TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+      TF_VAR_service_name: ${{ vars.SERVICE_NAME }}
+      TF_VAR_cluster_name: ${{ vars.ECS_CLUSTER_NAME }}
+      TF_VAR_vpc_id: ${{ vars.VPC_ID }}
+      TF_VAR_public_subnet_ids: ${{ vars.PUBLIC_SUBNET_IDS_JSON }}
+      TF_VAR_task_security_group_id: ${{ vars.TASK_SECURITY_GROUP_ID }}
+      TF_VAR_execution_role_arn: ${{ vars.EXECUTION_ROLE_ARN }}
+      TF_VAR_listener_arn: ${{ vars.ALB_LISTENER_ARN }}
+      TF_VAR_alb_dns_name: ${{ vars.ALB_DNS_NAME }}
+      TF_VAR_image_uri: ${{ vars.ECR_REPOSITORY_URL }}:destroyed
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Configure AWS credentials (GitHub OIDC)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_wrapper: false
+
+      - name: Resolve preview identifiers
+        id: preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          eval "$(bash scripts/preview-inputs.sh "${BRANCH}" "${SERVICE_NAME}" "${ALB_LISTENER_ARN}")"
+
+          {
+            echo "TF_VAR_environment=preview"
+            echo "TF_VAR_deployment_id=${DEPLOYMENT_ID}"
+            echo "TF_VAR_name_prefix=${NAME_PREFIX}"
+            echo "TF_VAR_path_pattern=${PATH_PATTERN}"
+            echo "TF_VAR_listener_rule_priority=${LISTENER_RULE_PRIORITY}"
+            echo "TF_VAR_branch=${BRANCH}"
+            echo "TF_VAR_capacity_provider=FARGATE_SPOT"
+            echo "TF_VAR_desired_count=1"
+            echo "TF_VAR_log_retention_days=3"
+            echo "STATE_KEY=${SERVICE_NAME}/branches/${DEPLOYMENT_ID}.tfstate"
+          } >> "$GITHUB_ENV"
+
+          echo "deployment_id=${DEPLOYMENT_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Terraform init
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform -chdir=terraform/service init -input=false -reconfigure \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=${STATE_KEY}" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      - name: Plan destroy
+        shell: bash
+        run: terraform -chdir=terraform/service plan -destroy -input=false -lock-timeout=10m -no-color -out=destroy.tfplan
+
+      - name: Apply destroy plan
+        shell: bash
+        run: terraform -chdir=terraform/service apply -input=false -lock-timeout=10m -no-color destroy.tfplan
+
+      - name: Remove state object
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws s3 rm "s3://${TF_STATE_BUCKET}/${STATE_KEY}" || true

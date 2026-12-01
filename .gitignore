@@ -1,0 +1,7 @@
+node_modules/
+.terraform/
+.terraform.tfstate.lock.info
+*.tfstate
+*.tfstate.*
+crash.log
+*.tfplan

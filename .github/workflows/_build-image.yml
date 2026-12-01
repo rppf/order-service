@@ -1,0 +1,159 @@
+name: build-image
+
+on:
+  workflow_call:
+    inputs:
+      branch:
+        description: Branch that owns the commit.
+        required: true
+        type: string
+      sha:
+        description: Commit SHA to build.
+        required: true
+        type: string
+    outputs:
+      image_uri:
+        description: Image reference pinned by digest (repo@sha256:...).
+        value: ${{ jobs.build.outputs.image_uri }}
+      image_tag:
+        description: Canonical immutable tag for this commit.
+        value: ${{ jobs.build.outputs.image_tag }}
+      digest:
+        description: Image digest.
+        value: ${{ jobs.build.outputs.digest }}
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build:
+    name: Build and push image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      image_uri: ${{ steps.result.outputs.image_uri }}
+      image_tag: ${{ steps.result.outputs.image_tag }}
+      digest: ${{ steps.result.outputs.digest }}
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ECR_REPOSITORY_URL: ${{ vars.ECR_REPOSITORY_URL }}
+      ECR_REPOSITORY_NAME: ${{ vars.ECR_REPOSITORY_NAME }}
+      BRANCH: ${{ inputs.branch }}
+      IMAGE_TAG: sha-${{ inputs.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+
+      - name: Configure AWS credentials (GitHub OIDC)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Validate configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${ECR_REPOSITORY_URL}" ]; then
+            echo "::error::Repository variable ECR_REPOSITORY_URL is not set."
+            exit 1
+          fi
+          repository="${ECR_REPOSITORY_NAME:-${ECR_REPOSITORY_URL#*/}}"
+          echo "ECR_REPOSITORY=${repository}" >> "$GITHUB_ENV"
+
+      - name: Reuse the existing image for this commit
+        id: existing
+        shell: bash
+        run: |
+          set -euo pipefail
+          if digest=$(aws ecr describe-images \
+              --repository-name "$ECR_REPOSITORY" \
+              --image-ids "imageTag=${IMAGE_TAG}" \
+              --query 'imageDetails[0].imageDigest' \
+              --output text 2>/dev/null); then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+            echo "::notice::${IMAGE_TAG} already exists; reusing ${digest} instead of rebuilding."
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Compute branch tag
+        if: steps.existing.outputs.found != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          slug=$(printf '%s' "$BRANCH" \
+            | tr '[:upper:]' '[:lower:]' \
+            | sed -E 's#^feature/##; s#[^a-z0-9]+#-#g; s#^-+##; s#-+$##' \
+            | cut -c1-12)
+          [ -n "$slug" ] || slug="branch"
+          echo "BRANCH_TAG=br-${slug}-$(printf '%s' "${{ inputs.sha }}" | cut -c1-7)" >> "$GITHUB_ENV"
+
+      - name: Login to Amazon ECR
+        if: steps.existing.outputs.found != 'true'
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+
+      - name: Set up Docker Buildx
+        if: steps.existing.outputs.found != 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and push
+        if: steps.existing.outputs.found != 'true'
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ${{ env.ECR_REPOSITORY_URL }}:${{ env.IMAGE_TAG }}
+            ${{ env.ECR_REPOSITORY_URL }}:${{ env.BRANCH_TAG }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ inputs.sha }}
+            org.opencontainers.image.title=${{ vars.SERVICE_NAME }}
+          build-args: |
+            SERVICE_NAME=${{ vars.SERVICE_NAME }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: mode=max
+          sbom: true
+
+      - name: Scan image for vulnerabilities
+        if: steps.existing.outputs.found != 'true'
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.ECR_REPOSITORY_URL }}@${{ steps.build.outputs.digest }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          # Report-only until a clean baseline exists; switch to "1" to gate deploys.
+          exit-code: "0"
+
+      - name: Resolve image digest
+        id: result
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.existing.outputs.found }}" = "true" ]; then
+            digest="${{ steps.existing.outputs.digest }}"
+          else
+            digest="${{ steps.build.outputs.digest }}"
+          fi
+
+          if [ -z "$digest" ] || [ "$digest" = "null" ]; then
+            echo "::error::Could not resolve an image digest."
+            exit 1
+          fi
+
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "image_uri=${ECR_REPOSITORY_URL}@${digest}" >> "$GITHUB_OUTPUT"
+          echo "### Image" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Tag: \`${IMAGE_TAG}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Digest: \`${digest}\`" >> "$GITHUB_STEP_SUMMARY"
