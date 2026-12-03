@@ -1,4 +1,4 @@
-FROM node:22-alpine
+FROM node:25-alpine
 # Pin this base image by digest (node:22-alpine@sha256:...) before production use.
 # Dependabot watches this file and opens digest bumps.
 
